@@ -1945,7 +1945,7 @@ end
 
 return updater
 ]=],
-  ["/ha/version"] = [[0.1.2
+  ["/ha/version"] = [[0.1.3
 ]],
   ["/ha/widgets/switch.lua"] = [[-- Widget script sent by a switch device to the pocket computer.
 -- The client shell loads this in a sandbox and calls the returned function.

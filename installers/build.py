@@ -41,6 +41,7 @@ TARGETS: dict[str, dict[str, object]] = {
             "/ha.lua": "main/app.lua",
             "/ha/lib/ha.lua": "shared/ha.lua",
             "/ha/main/widget_shell.lua": "main/widget_shell.lua",
+            "/ha/main/shortcuts.lua": "main/shortcuts.lua",
             "/ha/lib/updater.lua": "shared/updater.lua",
             "/ha/widgets/switch.lua": "switch/widget.lua",
             "/ha/widgets/dimmer.lua": "dimmer/widget.lua",

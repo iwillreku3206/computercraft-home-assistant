@@ -31,7 +31,7 @@ tried it" more than by a written spec. Read before you trust.
 
 | Component | Install path | Run | Purpose |
 |---|---|---|---|
-| Client | `/ha.lua` + `/ha/` | `ha` | Pocket UI, widgets, pairing, groups, filters |
+| Client | `/ha.lua` + `/ha/` | `ha` | Pocket UI, widgets, pairing, groups, filters, shortcuts |
 | Switch device | `/switch.lua` | `switch` | On/off redstone output |
 | Dimmer device | `/dimmer.lua` | `dimmer` | 0-15 analog redstone output |
 | Group slider | client-side | — | Controls a set of switch devices from 0-15 (%) |
@@ -298,9 +298,13 @@ screen contains:
   automatic install.
 - **Refresh GPS** — re-locates the pocket.
 
+The top bar has **Devices** and **Shortcuts** tabs. **Devices** shows the
+scrollable widget list with **Sort** and **Filters**; **Shortcuts** shows named
+shortcut lists with **New shortcut**. **Setup** stays available on both tabs.
+
 Long device and group names scroll in card titles and detail views instead of
 being cut off. The client keeps a separate `/ha/client.cfg` per pocket computer. Favorites,
-labels, filters, groups and pairings are therefore per-user.
+labels, filters, groups, shortcuts and pairings are therefore per-user.
 
 ### 3. Pair and use
 
@@ -311,8 +315,8 @@ pocket, open **Setup > Pair devices**, wait for the device to appear, and press
 Tap a widget's **title** to open its details screen, where you can favorite it,
 add/remove labels, or unpair it.
 
-Keyboard scrolling works with up/down and page up/page down on both the main
-list and overlay lists.
+Keyboard scrolling works with up/down and page up/page down on both the
+Devices and Shortcuts lists and on overlay lists.
 
 ## Groups
 
@@ -335,6 +339,20 @@ sides configuration.
 
 A group needs at least one paired switch device. A device can be in only one
 group.
+
+## Shortcuts
+
+The Shortcuts tab stores named, one-tap batches of absolute target values.
+Each action targets a switch (**On**/**Off**), a dimmer (0-15, shown as
+0-100%), or a group (0-15, shown as 0-100%). Running a shortcut applies online
+targets in order and shows a notice such as `Ran Movie` or
+`2/3 ran (1 skipped)`.
+
+Devices that belong to a group are not directly targetable; use the group
+action instead. Targets are stored by device/group ID, so renames show up
+without editing shortcuts. Removing a device or group, or adding a device to a
+group, prunes the affected direct actions; shortcuts left with no actions stay
+until edited or deleted.
 
 ## Offline behaviour
 
@@ -470,8 +488,8 @@ the device even if the unpair message was lost; pair again to re-add it.
 ## Configuration files
 
 - `/ha/client.cfg` — client only: name, network, channel, sort, GPS,
-  update channel, favorites, labels, filters, paired devices, groups, last
-  known states.
+  update channel, favorites, labels, filters, paired devices, groups,
+  shortcuts, last known states.
 - `/ha/switch.cfg`, `/ha/dimmer.cfg` — device only: name, sides, network,
   channel, pairing-open flag, GPS flag, paired clients, last output state.
 - `/ha/cache/widgets/<hash>.lua` — cached widget scripts.

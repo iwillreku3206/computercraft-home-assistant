@@ -11,6 +11,7 @@
 package.path = "/?.lua;" .. package.path
 
 local ha = require("ha.lib.ha")
+local shortcuts = require("ha.main.shortcuts")
 local shell = require("ha.main.widget_shell")
 local updater = require("ha.lib.updater")
 local basalt = ha.requireBasalt()
@@ -38,6 +39,7 @@ local function defaultConfig()
     },
     devices = {},
     groups = {},
+    shortcuts = {},
     pos = nil,
   }
 end
@@ -137,6 +139,9 @@ local function normalizeConfig()
   end
   cfg.labels = labels
 
+  cfg.shortcuts = type(cfg.shortcuts) == "table" and cfg.shortcuts or {}
+  shortcuts.normalize(cfg)
+
   if type(cfg.pos) ~= "table" then
     cfg.pos = nil
   end
@@ -170,6 +175,7 @@ local lastSentAt = {}
 local cards = {}
 local listContentHeight = 0
 local lastOrderSig = ""
+local activeTab
 
 local dirty = false
 local stateDirty = false
@@ -177,6 +183,8 @@ local lastSave = ha.now()
 local tickCount = 0
 local flushTimer
 local lastPairMessage = nil
+local shortcutNotice = nil
+local shortcutNoticeUntil = 0
 
 local main, W, H
 local clockLabel, modemLabel, sortButton, summaryLabel, updateButton
@@ -189,6 +197,11 @@ local overlayRenderQueued = false
 local activeScroll
 local activeScrollHeight = 0
 local rebuildQueued = false
+local shortcutDraft, shortcutStep, shortcutStepIndex
+local shortcutList
+local shortcutRows = {}
+local shortcutContentHeight = 0
+local lastDeviceSummary = ""
 
 local function requestGpsFix()
   if cfg.gps and modem then
@@ -202,11 +215,13 @@ local sendRaw, sendDiscover, openModem, closeModem
 local pairDevice, unpairDevice, adoptDevice, removeDevice
 local ensureWidget, requestWidget, saveWidgetSource
 local setGroupValue, applyGroupTarget, reconcileGroups, flushOutbox
-local queueCommand, toggleDevice, setDimmerValue
+local queueCommand, toggleDevice, setDimmerValue, setSwitchValue
+local runShortcut, refreshSummaryLabel
 local handleMessage, tick
 local buildMenuScreen, buildPairScreen, buildGroupsScreen, buildGroupEditScreen
 local buildFiltersScreen, buildNetworkScreen, buildDeviceScreen, buildUpdatesScreen
 local startUpdateCheck, startUpdateInstall, refreshUpdateUi
+local openShortcutEditor, rebuildShortcuts, setTab
 
 local function markDirty()
   dirty = true
@@ -246,6 +261,39 @@ local function groupOfDevice(id)
     end
   end
   return nil
+end
+
+local function shortcutGroup(key)
+  if type(key) ~= "string" then
+    return nil, nil
+  end
+  if cfg.groups[key] then
+    return cfg.groups[key], key
+  end
+  local gid = key:sub(2)
+  if cfg.groups[gid] then
+    return cfg.groups[gid], gid
+  end
+  return nil, gid
+end
+
+local function shortcutTargetName(key)
+  if type(key) ~= "string" then
+    return tostring(key or "")
+  end
+  if key:sub(1, 1) == "g" then
+    local group = shortcutGroup(key)
+    if group and group.name then
+      return group.name
+    end
+    return key
+  end
+  local id = tonumber(key:sub(2))
+  local device = id and cfg.devices[id] or nil
+  if device and device.name then
+    return device.name
+  end
+  return key
 end
 
 local function groupStats(group)
@@ -553,15 +601,99 @@ rebuildHome = function(keepOffset)
     list:setOffset(0, 0)
   end
 
-  summaryLabel:setText(ha.fit(string.format(
+  lastDeviceSummary = string.format(
     "%d/%d shown%s%s",
     #items,
     total,
     cfg.filters.favoritesOnly and " *" or "",
     #selectedLabels > 0 and (" #" .. tostring(#selectedLabels)) or ""
-  ), W - 2))
+  )
+  refreshSummaryLabel()
   sortButton:setText(cfg.sort == "distance" and "Sort:Dist" or "Sort:Name")
   lastOrderSig = itemSignature(items)
+end
+
+rebuildShortcuts = function(keepOffset)
+  if not shortcutList then
+    return
+  end
+  local oldOffset = 0
+  if keepOffset then
+    oldOffset = select(2, shortcutList:getOffset()) or 0
+  end
+  ha.clearMarqueesIn(shortcutList)
+  shortcutList:removeChildren()
+  shortcutRows = {}
+
+  local entries = {}
+  for id, shortcut in pairs(cfg.shortcuts) do
+    if type(shortcut) == "table" then
+      entries[#entries + 1] = { id = id, shortcut = shortcut }
+    end
+  end
+  table.sort(entries, function(a, b)
+    local an = tostring(a.shortcut.name or ""):lower()
+    local bn = tostring(b.shortcut.name or ""):lower()
+    if an == bn then
+      return tostring(a.id) < tostring(b.id)
+    end
+    return an < bn
+  end)
+
+  local y = 1
+  for _, entry in ipairs(entries) do
+    local id = entry.id
+    local shortcut = entry.shortcut
+    local nameLabel = shortcutList:addLabel()
+      :setPosition(1, y)
+      :setSize(W - 8, 1)
+      :setText("")
+    ha.marqueeLabel(nameLabel, shortcut.name or tostring(id), W - 8)
+    local runButton = shortcutList:addButton()
+      :setPosition(W - 7, y)
+      :setSize(7, 1)
+      :setText("Run")
+    runButton:onClick(function()
+      runShortcut(id)
+    end)
+    local summary = shortcutList:addLabel()
+      :setPosition(1, y + 1)
+      :setSize(W - 8, 1)
+      :setText("")
+    ha.marqueeLabel(summary, shortcuts.summaryText(cfg, shortcut), W - 8)
+    local editButton = shortcutList:addButton()
+      :setPosition(W - 7, y + 1)
+      :setSize(7, 1)
+      :setText("Edit")
+    editButton:onClick(function()
+      openShortcutEditor(id)
+    end)
+    shortcutRows[id] = {
+      name = nameLabel,
+      summary = summary,
+      run = runButton,
+      edit = editButton,
+    }
+    y = y + 3
+  end
+
+  if #entries == 0 then
+    shortcutList:addLabel()
+      :setPosition(1, 1)
+      :setSize(W - 2, 4)
+      :setText("No shortcuts yet.\nTap New shortcut to add one.")
+    shortcutContentHeight = 4
+  else
+    shortcutContentHeight = math.max(0, y - 1)
+  end
+
+  local maxOffset = math.max(0, shortcutContentHeight - shortcutList:getHeight())
+  if keepOffset then
+    shortcutList:setOffset(0, ha.clamp(oldOffset, 0, maxOffset))
+  else
+    shortcutList:setOffset(0, 0)
+  end
+  refreshSummaryLabel()
 end
 
 scheduleRebuild = function(keepOffset)
@@ -875,6 +1007,19 @@ setDimmerValue = function(id, value)
   return true
 end
 
+setSwitchValue = function(id, value)
+  local device = cfg.devices[id]
+  if not device or device.kind ~= "switch" or not isOnline(device) then
+    return false
+  end
+  local desired = value == true
+  device.value = desired
+  markStateDirty()
+  queueCommand(id, desired)
+  refreshDeviceCards(id)
+  return true
+end
+
 applyGroupTarget = function(group, sendAll)
   local members = #group.members
   if members == 0 then
@@ -922,6 +1067,51 @@ setGroupValue = function(gid, value)
   applyGroupTarget(group, true)
   refreshCard("g" .. gid)
   return true
+end
+
+runShortcut = function(id)
+  local shortcut = cfg.shortcuts[id]
+  local actions = shortcut and type(shortcut.actions) == "table"
+    and shortcut.actions or {}
+  local name = shortcut and shortcut.name or tostring(id or "")
+  local ran, skipped = shortcuts.run(cfg, actions, {
+    canApply = function(key, kind)
+      if kind == "group" then
+        local group = shortcutGroup(key)
+        if not group then
+          return false
+        end
+        local online = groupStats(group)
+        return online > 0
+      end
+      local device = cfg.devices[tonumber(key:sub(2))]
+      return isOnline(device)
+    end,
+    apply = function(key, kind, value)
+      if kind == "switch" then
+        return setSwitchValue(tonumber(key:sub(2)), value)
+      elseif kind == "dimmer" then
+        return setDimmerValue(tonumber(key:sub(2)), value)
+      elseif kind == "group" then
+        local group, gid = shortcutGroup(key)
+        if not group then
+          return false
+        end
+        return setGroupValue(gid, value)
+      end
+      return false
+    end,
+  })
+  if #actions == 0 then
+    shortcutNotice = "No actions to run"
+  elseif skipped == 0 then
+    shortcutNotice = "Ran " .. name
+  else
+    shortcutNotice = string.format("%d/%d ran (%d skipped)", ran, #actions, skipped)
+  end
+  shortcutNoticeUntil = ha.now() + 5000
+  refreshSummaryLabel()
+  return ran, skipped
 end
 
 ---------------------------------------------------------------------------
@@ -1035,9 +1225,13 @@ removeDevice = function(id, silent)
     end
   end
 
+  shortcuts.normalize(cfg)
   saveNow()
   if not silent then
     ha.log("removed device", id)
+  end
+  if activeTab == "shortcuts" then
+    rebuildShortcuts(true)
   end
   scheduleRebuild(true)
   if overlayScreen == "device" and overlayArg == "d" .. tostring(id) then
@@ -1301,6 +1495,8 @@ local screenTitles = {
   network = "Network",
   updates = "Updates",
   device = "Details",
+  action_target = "Choose target",
+  action_value = "Action",
 }
 
 closeOverlay = function()
@@ -1310,6 +1506,9 @@ closeOverlay = function()
   overlayScreen = nil
   overlayArg = nil
   overlayParent = nil
+  shortcutDraft = nil
+  shortcutStep = nil
+  shortcutStepIndex = nil
   ha.clearMarqueesIn(overlay)
   overlay:clearFocusedChild()
   overlay:hide()
@@ -1317,10 +1516,32 @@ closeOverlay = function()
   defer(function()
     rebuildHome(true)
     refreshAllCards()
+    if activeTab == "shortcuts" then
+      rebuildShortcuts(true)
+    end
+    refreshSummaryLabel()
   end)
 end
 
 overlayBack = function()
+  if overlayScreen == "shortcut_edit" then
+    closeOverlay()
+    return
+  elseif overlayScreen == "action_target" then
+    shortcutStep = nil
+    shortcutStepIndex = nil
+    openScreen("shortcut_edit", nil, nil)
+    return
+  elseif overlayScreen == "action_value" then
+    shortcutStep = nil
+    shortcutStepIndex = nil
+    if overlayParent == "action_target" then
+      openScreen("action_target", nil, "shortcut_edit")
+    else
+      openScreen("shortcut_edit", nil, nil)
+    end
+    return
+  end
   local parent = overlayParent
   if overlayScreen == "menu" or parent == nil then
     closeOverlay()
@@ -1342,6 +1563,38 @@ openScreen = function(name, arg, parent)
       renderOverlay()
     end)
   end
+end
+
+openShortcutEditor = function(id)
+  local existing = nil
+  if id ~= nil then
+    existing = cfg.shortcuts[id]
+    if not existing then
+      return
+    end
+  end
+  local name, actions, createdAt
+  if existing then
+    name = existing.name
+    actions = ha.deepcopy(type(existing.actions) == "table" and existing.actions or {})
+    createdAt = existing.createdAt
+  else
+    local count = 0
+    for _ in pairs(cfg.shortcuts) do
+      count = count + 1
+    end
+    name = "Shortcut " .. tostring(count + 1)
+    actions = {}
+  end
+  shortcutDraft = {
+    id = existing and id or nil,
+    name = name,
+    actions = actions,
+    createdAt = createdAt,
+  }
+  shortcutStep = nil
+  shortcutStepIndex = nil
+  openScreen("shortcut_edit", nil, nil)
 end
 
 local function overlayHeader(title)
@@ -1802,7 +2055,11 @@ buildGroupEditScreen = function()
       value = valueForCount(on, #members),
       createdAt = group and group.createdAt or ha.now(),
     }
+    shortcuts.normalize(cfg)
     saveNow()
+    if activeTab == "shortcuts" then
+      rebuildShortcuts(true)
+    end
     scheduleRebuild(true)
     openScreen("groups", nil, "menu")
   end)
@@ -1817,7 +2074,11 @@ buildGroupEditScreen = function()
       cfg.groups[group.id] = nil
       cfg.labels["g" .. group.id] = nil
       cfg.favorites["g" .. group.id] = nil
+      shortcuts.normalize(cfg)
       saveNow()
+      if activeTab == "shortcuts" then
+        rebuildShortcuts(true)
+      end
       scheduleRebuild(true)
       openScreen("groups", nil, "menu")
     end)
@@ -2254,7 +2515,11 @@ buildDeviceScreen = function()
       cfg.groups[item.groupId] = nil
       cfg.labels["g" .. item.groupId] = nil
       cfg.favorites["g" .. item.groupId] = nil
+      shortcuts.normalize(cfg)
       saveNow()
+      if activeTab == "shortcuts" then
+        rebuildShortcuts(true)
+      end
       closeOverlay()
     end)
   else
@@ -2266,6 +2531,356 @@ buildDeviceScreen = function()
     unpair:onClick(function()
       unpairDevice(item.deviceId)
       closeOverlay()
+    end)
+  end
+end
+
+local function shortcutFallbackScreen()
+  if shortcutDraft then
+    openScreen("shortcut_edit", nil, nil)
+  else
+    closeOverlay()
+  end
+end
+
+local function buildShortcutEditScreen()
+  if not shortcutDraft then
+    closeOverlay()
+    return
+  end
+  shortcutDraft.actions = type(shortcutDraft.actions) == "table" and shortcutDraft.actions or {}
+  local panel = overlayHeader(shortcutDraft.id and "Edit shortcut" or "New shortcut")
+
+  panel:addLabel():setPosition(1, 1):setSize(W - 2, 1):setText("Name")
+  local nameInput = panel:addInput()
+    :setPosition(1, 2)
+    :setSize(W - 2, 1)
+    :setInputLimit(24)
+    :setValue(shortcutDraft.name or "")
+
+  local addAction = panel:addButton()
+    :setPosition(1, 3)
+    :setSize(W - 2, 1)
+    :setText("Add action")
+  addAction:onClick(function()
+    shortcutDraft.name = nameInput:getValue()
+    openScreen("action_target", nil, "shortcut_edit")
+  end)
+
+  panel:addLabel()
+    :setPosition(1, 4)
+    :setSize(W - 2, 1)
+    :setText("Actions (" .. tostring(#shortcutDraft.actions) .. ")")
+
+  local scroll = panel:addScrollableFrame()
+    :setPosition(1, 5)
+    :setSize(W, math.max(2, H - 9))
+    :setBackground(colors.black)
+    :setDirection("vertical")
+  activeScroll = scroll
+  activeScrollHeight = #shortcutDraft.actions
+
+  local y = 1
+  for index, action in ipairs(shortcutDraft.actions) do
+    local summary = scroll:addButton()
+      :setPosition(1, y)
+      :setSize(W - 3, 1)
+    ha.marqueeLabel(summary, shortcuts.actionText(cfg, action), W - 3)
+    summary:onClick(function()
+      shortcutDraft.name = nameInput:getValue()
+      shortcutStep = { target = action.target, value = action.value }
+      shortcutStepIndex = index
+      openScreen("action_value", nil, "shortcut_edit")
+    end)
+    local remove = scroll:addButton()
+      :setPosition(W - 1, y)
+      :setSize(1, 1)
+      :setText("X")
+    remove:onClick(function()
+      shortcutDraft.name = nameInput:getValue()
+      table.remove(shortcutDraft.actions, index)
+      shortcutStep = nil
+      shortcutStepIndex = nil
+      defer(renderOverlay)
+    end)
+    y = y + 1
+  end
+  if #shortcutDraft.actions == 0 then
+    scroll:addLabel()
+      :setPosition(1, 1)
+      :setSize(W - 2, 3)
+      :setText("No actions yet. Use Add action.")
+  end
+
+  local errorLabel = panel:addLabel()
+    :setPosition(1, H - 4)
+    :setSize(W - 2, 1)
+    :setText("")
+    :setForeground(colors.red)
+
+  local exists = shortcutDraft.id ~= nil
+  local save = panel:addButton()
+    :setPosition(1, H - 3)
+    :setSize(exists and math.floor((W - 2) / 2) or (W - 2), 1)
+    :setText("Save")
+  save:onClick(function()
+    local name = ha.safeText(nameInput:getValue(), 24)
+    if name == "" then
+      errorLabel:setText("Name cannot be empty")
+      return
+    end
+    local cleanActions = {}
+    for _, action in ipairs(shortcutDraft.actions) do
+      local normalized = shortcuts.normalizeAction(cfg, action)
+      if not normalized then
+        errorLabel:setText("Target unavailable")
+        return
+      end
+      cleanActions[#cleanActions + 1] = normalized
+    end
+    if #cleanActions == 0 then
+      errorLabel:setText("Add at least one action")
+      return
+    end
+    local shortcutId = shortcutDraft.id
+    if not shortcutId then
+      repeat
+        shortcutId = "s" .. tostring(ha.now()) .. "_" .. tostring(math.random(1000, 9999))
+      until not cfg.shortcuts[shortcutId]
+    end
+    local createdAt = ha.now()
+    if shortcutDraft.id and type(shortcutDraft.createdAt) == "number" then
+      createdAt = shortcutDraft.createdAt
+    end
+    cfg.shortcuts[shortcutId] = {
+      id = shortcutId,
+      name = name,
+      actions = cleanActions,
+      createdAt = createdAt,
+    }
+    shortcutStep = nil
+    shortcutStepIndex = nil
+    saveNow()
+    closeOverlay()
+  end)
+
+  if exists then
+    local delete = panel:addButton()
+      :setPosition(math.floor((W - 2) / 2) + 2, H - 3)
+      :setSize(math.ceil((W - 2) / 2), 1)
+      :setText("Delete")
+      :setBackground(colors.red)
+    delete:onClick(function()
+      cfg.shortcuts[shortcutDraft.id] = nil
+      shortcutStep = nil
+      shortcutStepIndex = nil
+      saveNow()
+      closeOverlay()
+    end)
+  end
+end
+
+local function buildActionTargetScreen()
+  if not shortcutDraft then
+    closeOverlay()
+    return
+  end
+  shortcutDraft.actions = type(shortcutDraft.actions) == "table" and shortcutDraft.actions or {}
+  local panel = overlayHeader(screenTitles.action_target)
+  local scroll = panel:addScrollableFrame()
+    :setPosition(1, 1)
+    :setSize(W, H - 1)
+    :setBackground(colors.black)
+    :setDirection("vertical")
+  activeScroll = scroll
+  activeScrollHeight = 0
+
+  local existing = {}
+  for _, action in ipairs(shortcutDraft.actions) do
+    if type(action) == "table" and action.target then
+      existing[action.target] = true
+    end
+  end
+  local targets = {}
+  for id, device in pairs(cfg.devices) do
+    local key = "d" .. tostring(id)
+    if not existing[key] then
+      local kind = shortcuts.targetKind(cfg, key)
+      if kind then
+        targets[#targets + 1] = { key = key, name = device.name or key, kind = kind }
+      end
+    end
+  end
+  for gid, group in pairs(cfg.groups) do
+    local key = "g" .. tostring(gid)
+    if not existing[key] then
+      local kind = shortcuts.targetKind(cfg, key)
+      if kind then
+        targets[#targets + 1] = { key = key, name = group.name or key, kind = kind }
+      end
+    end
+  end
+  table.sort(targets, function(a, b)
+    local an, bn = a.name:lower(), b.name:lower()
+    if an == bn then
+      return a.key < b.key
+    end
+    return an < bn
+  end)
+
+  local y = 1
+  for _, target in ipairs(targets) do
+    local button = scroll:addButton()
+      :setPosition(1, y)
+      :setSize(W - 2, 1)
+    ha.marqueeLabel(button, target.name .. " (" .. target.kind .. ")", W - 2)
+    button:onClick(function()
+      shortcutStep = {
+        target = target.key,
+        value = shortcuts.defaultValue(cfg, target.key),
+      }
+      shortcutStepIndex = nil
+      openScreen("action_value", nil, "action_target")
+    end)
+    y = y + 1
+  end
+  activeScrollHeight = #targets
+  if #targets == 0 then
+    scroll:addLabel()
+      :setPosition(1, 1)
+      :setSize(W - 2, 4)
+      :setText("No available targets.\nPair a device or create a group first.")
+  end
+end
+
+local function buildActionValueScreen()
+  local step = shortcutStep
+  if type(step) ~= "table" or not step.target then
+    shortcutFallbackScreen()
+    return
+  end
+  local key = step.target
+  local kind = shortcuts.targetKind(cfg, key)
+  if not kind then
+    shortcutFallbackScreen()
+    return
+  end
+  local panel = overlayHeader(screenTitles.action_value)
+  local nameLabel = panel:addLabel()
+    :setPosition(1, 1)
+    :setSize(W - 2, 1)
+    :setText("")
+  ha.marqueeLabel(nameLabel, shortcutTargetName(key) .. " (" .. kind .. ")", W - 2)
+
+  local function saveStep(value)
+    if not shortcutDraft then
+      closeOverlay()
+      return
+    end
+    shortcutStep.value = value
+    local action = { target = shortcutStep.target, value = shortcutStep.value }
+    shortcutDraft.actions = type(shortcutDraft.actions) == "table" and shortcutDraft.actions or {}
+    if shortcutStepIndex ~= nil then
+      shortcutDraft.actions[shortcutStepIndex] = action
+    else
+      shortcutDraft.actions[#shortcutDraft.actions + 1] = action
+    end
+    shortcutStep = nil
+    shortcutStepIndex = nil
+    openScreen("shortcut_edit", nil, nil)
+  end
+
+  if kind == "switch" then
+    local selected = shortcutStep.value == true
+    local onButton = panel:addButton()
+      :setPosition(1, 3)
+      :setSize(W - 2, 1)
+      :setText("On")
+    local offButton = panel:addButton()
+      :setPosition(1, 4)
+      :setSize(W - 2, 1)
+      :setText("Off")
+    local function refreshSelection()
+      if selected then
+        onButton:setBackground(colors.lime)
+        onButton:setForeground(colors.black)
+        offButton:setBackground(colors.gray)
+        offButton:setForeground(colors.white)
+      else
+        onButton:setBackground(colors.gray)
+        onButton:setForeground(colors.white)
+        offButton:setBackground(colors.lime)
+        offButton:setForeground(colors.black)
+      end
+    end
+    onButton:onClick(function()
+      selected = true
+      refreshSelection()
+    end)
+    offButton:onClick(function()
+      selected = false
+      refreshSelection()
+    end)
+    refreshSelection()
+
+    local save = panel:addButton()
+      :setPosition(1, H - 3)
+      :setSize(W - 2, 1)
+      :setText("Save")
+    save:onClick(function()
+      saveStep(selected)
+    end)
+  else
+    local initial = shortcuts.normalizeValue(kind, shortcutStep.value)
+    if initial == nil then
+      initial = shortcuts.defaultValue(cfg, key)
+    end
+    local level = initial or 0
+    local slider = panel:addSlider()
+      :setPosition(1, 3)
+      :setSize(W - 2, 1)
+      :setMaxValue(15)
+      :setBarType("horizontal")
+
+    local function levelFromIndex(index)
+      local size = slider:getWidth()
+      if size <= 1 then
+        return 0
+      end
+      return math.floor((index - 1) / (size - 1) * 15 + 0.5)
+    end
+
+    local function indexFromLevel(value)
+      local size = slider:getWidth()
+      if size <= 1 then
+        return 1
+      end
+      return math.floor(value / 15 * (size - 1) + 0.5) + 1
+    end
+
+    local valueLabel = panel:addLabel()
+      :setPosition(1, 4)
+      :setSize(W - 2, 1)
+      :setText("Value: " .. tostring(ha.pct(level)) .. "%")
+
+    local syncing = false
+    slider:onChange(function()
+      if syncing then
+        return
+      end
+      level = levelFromIndex(slider:getIndex())
+      valueLabel:setText("Value: " .. tostring(ha.pct(level)) .. "%")
+    end)
+    syncing = true
+    slider:setIndex(indexFromLevel(level))
+    syncing = false
+
+    local save = panel:addButton()
+      :setPosition(1, H - 3)
+      :setSize(W - 2, 1)
+      :setText("Save")
+    save:onClick(function()
+      saveStep(level)
     end)
   end
 end
@@ -2292,6 +2907,12 @@ renderOverlay = function()
     buildUpdatesScreen()
   elseif overlayScreen == "device" then
     buildDeviceScreen()
+  elseif overlayScreen == "shortcut_edit" then
+    buildShortcutEditScreen()
+  elseif overlayScreen == "action_target" then
+    buildActionTargetScreen()
+  elseif overlayScreen == "action_value" then
+    buildActionValueScreen()
   else
     closeOverlay()
   end
@@ -2315,6 +2936,12 @@ tick = function()
     os.reboot()
   end
   clockLabel:setText(ha.clockText())
+  if shortcutNotice and ha.now() >= shortcutNoticeUntil then
+    shortcutNotice = nil
+    if activeTab == "shortcuts" then
+      refreshSummaryLabel()
+    end
+  end
   if dirty and ha.now() - lastSave > 2000 then
     saveNow()
   elseif stateDirty and ha.now() - lastSave > 60000 then
@@ -2397,18 +3024,22 @@ main:setTheme({
 })
 W, H = main:getSize()
 
-local title = main:addLabel()
+activeTab = "devices"
+local tabW = math.floor(W / 2)
+local tabDevicesButton = main:addButton()
   :setPosition(1, 1)
-  :setSize(W - 6, 1)
-  :setText(ha.fit("Home Assistant", W - 6))
-  :setForeground(colors.white)
-
-modemLabel = main:addLabel()
-  :setPosition(W - 5, 1)
-  :setSize(5, 1)
-  :setTextAlign("right")
-  :setText("!net")
-  :setForeground(colors.red)
+  :setSize(tabW, 1)
+  :setText("Devices")
+tabDevicesButton:onClick(function()
+  setTab("devices")
+end)
+local tabShortcutsButton = main:addButton()
+  :setPosition(tabW + 1, 1)
+  :setSize(W - tabW, 1)
+  :setText("Shortcuts")
+tabShortcutsButton:onClick(function()
+  setTab("shortcuts")
+end)
 
 sortButton = main:addButton()
   :setPosition(1, 2)
@@ -2429,8 +3060,16 @@ filterButton:onClick(function()
   openScreen("filters", nil, "menu")
 end)
 
+local newShortcutButton = main:addButton()
+  :setPosition(1, 2)
+  :setSize(12, 1)
+  :setText("New shortcut")
+newShortcutButton:onClick(function()
+  openShortcutEditor(nil)
+end)
+
 local setupButton = main:addButton()
-  :setPosition(19, 2)
+  :setPosition(W - 7, 2)
   :setSize(7, 1)
   :setText("Setup")
 setupButton:onClick(function()
@@ -2460,6 +3099,12 @@ list = main:addScrollableFrame()
   :setBackground(colors.black)
   :setDirection("vertical")
 
+shortcutList = main:addScrollableFrame()
+  :setPosition(1, 4)
+  :setSize(W, H - 4)
+  :setBackground(colors.black)
+  :setDirection("vertical")
+
 local footer = main:addFrame()
   :setPosition(1, H)
   :setSize(W, 1)
@@ -2467,9 +3112,16 @@ local footer = main:addFrame()
   :setForeground(colors.lightGray)
   :setZIndex(20)
 
-clockLabel = footer:addLabel()
+modemLabel = footer:addLabel()
   :setPosition(1, 1)
-  :setSize(W, 1)
+  :setSize(6, 1)
+  :setTextAlign("left")
+  :setText("!net")
+  :setForeground(colors.red)
+
+clockLabel = footer:addLabel()
+  :setPosition(7, 1)
+  :setSize(W - 6, 1)
   :setText(ha.clockText())
   :setTextAlign("right")
   :setForeground(colors.lightGray)
@@ -2482,8 +3134,57 @@ overlay = main:addFrame()
   :setZIndex(100)
   :hide()
 
+refreshSummaryLabel = function()
+  if not summaryLabel then
+    return
+  end
+  local text
+  if activeTab == "shortcuts" then
+    if shortcutNotice then
+      text = shortcutNotice
+    else
+      local count = 0
+      for _ in pairs(cfg.shortcuts) do
+        count = count + 1
+      end
+      text = tostring(count) .. (count == 1 and " shortcut" or " shortcuts")
+    end
+  else
+    text = lastDeviceSummary
+  end
+  ha.marqueeLabel(summaryLabel, text, W - 9)
+end
+
+setTab = function(tab)
+  activeTab = tab == "shortcuts" and "shortcuts" or "devices"
+  if activeTab == "shortcuts" then
+    tabShortcutsButton:setBackground(colors.lime)
+    tabShortcutsButton:setForeground(colors.black)
+    tabDevicesButton:setBackground(colors.gray)
+    tabDevicesButton:setForeground(colors.white)
+    sortButton:hide()
+    filterButton:hide()
+    list:hide()
+    newShortcutButton:show()
+    shortcutList:show()
+    rebuildShortcuts()
+  else
+    tabDevicesButton:setBackground(colors.lime)
+    tabDevicesButton:setForeground(colors.black)
+    tabShortcutsButton:setBackground(colors.gray)
+    tabShortcutsButton:setForeground(colors.white)
+    sortButton:show()
+    filterButton:show()
+    list:show()
+    newShortcutButton:hide()
+    shortcutList:hide()
+  end
+  refreshSummaryLabel()
+end
+
 openModem()
 rebuildHome(false)
+setTab("devices")
 for id, device in pairs(cfg.devices) do
   if device.widgetHash then
     ensureWidget(id, device.widgetHash)
@@ -2542,23 +3243,29 @@ basalt.onEvent(function(event, p1, p2, p3, p4, p5)
         return false
       end
     elseif not overlayVisible then
+      local frame = list
+      local contentHeight = listContentHeight
+      if activeTab == "shortcuts" then
+        frame = shortcutList
+        contentHeight = shortcutContentHeight
+      end
       if key == keys.up then
-        scrollFrame(list, -2, listContentHeight)
+        scrollFrame(frame, -2, contentHeight)
         return false
       elseif key == keys.down then
-        scrollFrame(list, 2, listContentHeight)
+        scrollFrame(frame, 2, contentHeight)
         return false
       elseif key == keys.pageUp then
-        scrollFrame(list, -6, listContentHeight)
+        scrollFrame(frame, -6, contentHeight)
         return false
       elseif key == keys.pageDown then
-        scrollFrame(list, 6, listContentHeight)
+        scrollFrame(frame, 6, contentHeight)
         return false
       elseif keys.home and key == keys.home then
-        scrollFrame(list, -listContentHeight, listContentHeight)
+        scrollFrame(frame, -contentHeight, contentHeight)
         return false
       elseif keys["end"] and key == keys["end"] then
-        scrollFrame(list, listContentHeight, listContentHeight)
+        scrollFrame(frame, contentHeight, contentHeight)
         return false
       end
     end

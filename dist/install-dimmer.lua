@@ -2048,7 +2048,7 @@ end
 
 return updater
 ]=],
-  ["/ha/version"] = [[0.1.2
+  ["/ha/version"] = [[0.1.3
 ]],
   ["/ha/widgets/dimmer.lua"] = [[-- Widget script sent by a dimmer device to the pocket computer.
 return function(ctx)
